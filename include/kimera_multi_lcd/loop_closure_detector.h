@@ -209,6 +209,21 @@ class LoopClosureDetector : public LoopClosureDetectorBase {
 
   inline LcdParams getParams() const { return params_; }
 
+  // RANSAC statistics of the most recent geometricVerificationNister() and
+  // recoverPose() calls, for timing logs. Iteration counts of -1 mean the
+  // stage did not run.
+  struct RansacStats {
+    int mono_input = 0;
+    int mono_iterations = -1;
+    int pnp_forward_input = 0;
+    int pnp_forward_iterations = -1;
+    double pnp_forward_ms = -1.0;
+    int pnp_backward_input = 0;
+    int pnp_backward_iterations = -1;
+    double pnp_backward_ms = -1.0;
+  };
+  inline const RansacStats& lastRansacStats() const { return last_ransac_stats_; }
+
   virtual void matchFeatures(const std::vector<cv::Point2f>& query_kpts,
                              const cv::Mat& query_desc,
                              std::vector<cv::Point2f>& train_kpts,
@@ -220,6 +235,7 @@ class LoopClosureDetector : public LoopClosureDetectorBase {
   size_t total_global_desc_matches_;
   size_t total_geom_verifications_mono_;
   size_t total_geometric_verifications_;
+  RansacStats last_ransac_stats_;
 
   // Database of BOW vectors from each robot (trajectory)
   std::unordered_map<RobotId, PoseGlobalDesc> global_descs_;

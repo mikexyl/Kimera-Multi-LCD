@@ -9,7 +9,11 @@
 #include <glog/logging.h>
 #include <spdlog/fmt/fmt.h>
 
+#include <unistd.h>
+
 #include <cassert>
+#include <cstdlib>
+#include <mutex>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -36,6 +40,42 @@ using ProblemPnP = opengv::sac_problems::absolute_pose::AbsolutePoseSacProblem;
 using AdapterPnp = opengv::absolute_pose::CentralAbsoluteAdapter;
 
 namespace kimera_multi_lcd {
+
+namespace ransac_dump {
+// Opt-in dump of RANSAC inputs for offline benchmarking. When the environment
+// variable SBSLAM_RANSAC_DUMP is set, each monocular and PnP RANSAC call
+// appends one binary record to "$SBSLAM_RANSAC_DUMP.<pid>.bin".
+inline std::ofstream* stream() {
+  static std::mutex mutex;
+  static std::unique_ptr<std::ofstream> file;
+  static bool initialized = false;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (!initialized) {
+    initialized = true;
+    const char* prefix = std::getenv("SBSLAM_RANSAC_DUMP");
+    if (prefix != nullptr && prefix[0] != '\0') {
+      const std::string path =
+          std::string(prefix) + "." + std::to_string(::getpid()) + ".bin";
+      file = std::make_unique<std::ofstream>(path, std::ios::binary);
+      if (!file->is_open()) {
+        LOG(ERROR) << "Could not open RANSAC dump " << path;
+        file.reset();
+      }
+    }
+  }
+  return file.get();
+}
+
+template <typename T>
+inline void put(std::ofstream* out, const T& value) {
+  out->write(reinterpret_cast<const char*>(&value), sizeof(T));
+}
+
+template <typename Vector>
+inline void putVec3(std::ofstream* out, const Vector& v) {
+  for (int i = 0; i < 3; ++i) put<double>(out, v[i]);
+}
+}  // namespace ransac_dump
 
 // Template implementations
 template <typename Database, typename FeatureDetector, typename FeatureMatcher>
@@ -262,6 +302,8 @@ bool LoopClosureDetector<Database, FeatureDetector, FeatureMatcher>::
   assert(NULL != inlier_match);
 
   total_geom_verifications_mono_++;
+  last_ransac_stats_ = RansacStats();
+  last_ransac_stats_.mono_input = static_cast<int>(inlier_query->size());
 
   std::vector<unsigned int> i_query = *inlier_query;
   std::vector<unsigned int> i_match = *inlier_match;
@@ -299,6 +341,17 @@ bool LoopClosureDetector<Database, FeatureDetector, FeatureMatcher>::
   }
 
   Adapter adapter(query_versors, match_versors);
+  if (std::ofstream* dump = ransac_dump::stream()) {
+    ransac_dump::put<int32_t>(dump, 1);
+    ransac_dump::put<int32_t>(dump, static_cast<int32_t>(query_versors.size()));
+    ransac_dump::put<double>(dump, params_.ransac_threshold_mono_);
+    ransac_dump::put<int32_t>(dump, params_.max_ransac_iterations_mono_);
+    for (size_t i = 0; i < query_versors.size(); ++i) {
+      ransac_dump::putVec3(dump, query_versors[i]);
+      ransac_dump::putVec3(dump, match_versors[i]);
+    }
+    dump->flush();
+  }
 
   // Use RANSAC to solve the central-relative-pose problem.
   opengv::sac::Ransac<RansacProblem> ransac;
@@ -315,6 +368,7 @@ bool LoopClosureDetector<Database, FeatureDetector, FeatureMatcher>::
   auto time_ransac_start = std::chrono::high_resolution_clock::now();
   bool ransac_success = ransac.computeModel();
   auto time_ransac_end = std::chrono::high_resolution_clock::now();
+  last_ransac_stats_.mono_iterations = ransac.iterations_;
   std::chrono::duration<double> elapsed_ransac = time_ransac_end - time_ransac_start;
   VLOG(1) << "Monocular RANSAC took " << elapsed_ransac.count() * 1000 << " ms.";
   VLOG(1) << "RANSAC result - success: " << ransac_success
@@ -361,6 +415,8 @@ bool LoopClosureDetector<Database, FeatureDetector, FeatureMatcher>::recoverPose
   CHECK_NOTNULL(inlier_query);
   CHECK_NOTNULL(inlier_match);
   total_geometric_verifications_++;
+  last_ransac_stats_.pnp_forward_iterations = -1;
+  last_ransac_stats_.pnp_backward_iterations = -1;
   std::vector<unsigned int> i_query;  // input indices to stereo ransac
   std::vector<unsigned int> i_match;
   std::vector<std::pair<unsigned int, unsigned int>> forward_pairs;
@@ -410,6 +466,30 @@ bool LoopClosureDetector<Database, FeatureDetector, FeatureMatcher>::recoverPose
   const double threshold =
       1.0 - std::cos(std::atan(std::sqrt(2.0) * reprojection_error / avg_focal_length));
 
+  if (std::ofstream* dump = ransac_dump::stream()) {
+    ransac_dump::put<int32_t>(dump, 2);
+    ransac_dump::put<int32_t>(dump, static_cast<int32_t>(points_match.size()));
+    ransac_dump::put<int32_t>(dump, static_cast<int32_t>(points_query.size()));
+    ransac_dump::put<double>(dump, threshold);
+    ransac_dump::put<int32_t>(dump, params_.max_ransac_iterations_);
+    ransac_dump::put<int32_t>(dump, R_query_match_prior ? 1 : 0);
+    gtsam::Matrix3 R_prior = gtsam::Matrix3::Identity();
+    if (R_query_match_prior) {
+      R_prior = R_query_match_prior->matrix();
+    }
+    for (int r = 0; r < 3; ++r)
+      for (int c = 0; c < 3; ++c) ransac_dump::put<double>(dump, R_prior(r, c));
+    for (size_t i = 0; i < points_match.size(); ++i) {
+      ransac_dump::putVec3(dump, bearing_vectors_query[i]);
+      ransac_dump::putVec3(dump, points_match[i]);
+    }
+    for (size_t i = 0; i < points_query.size(); ++i) {
+      ransac_dump::putVec3(dump, bearing_vectors_match[i]);
+      ransac_dump::putVec3(dump, points_query[i]);
+    }
+    dump->flush();
+  }
+
   // Compute transform using RANSAC 3-point method (Arun).
   // Forward direction: query <- match
   std::shared_ptr<ProblemPnP> ptcloudproblem_ptr(
@@ -434,6 +514,9 @@ bool LoopClosureDetector<Database, FeatureDetector, FeatureMatcher>::recoverPose
   bool ransac_forward_success = ransac_forward.computeModel();
   auto time_ransac_end = std::chrono::high_resolution_clock::now();
   std::chrono::duration<double> elapsed_ransac = time_ransac_end - time_ransac_start;
+  last_ransac_stats_.pnp_forward_input = static_cast<int>(points_match.size());
+  last_ransac_stats_.pnp_forward_iterations = ransac_forward.iterations_;
+  last_ransac_stats_.pnp_forward_ms = elapsed_ransac.count() * 1000.0;
   VLOG(1) << "Stereo RANSAC (forward) took " << elapsed_ransac.count() * 1000 << " ms.";
   VLOG(1) << "RANSAC result (forward) - success: " << ransac_forward_success
           << " iterations performed: " << ransac_forward.iterations_
@@ -487,7 +570,14 @@ bool LoopClosureDetector<Database, FeatureDetector, FeatureMatcher>::recoverPose
     ransac_backward.max_iterations_ = params_.max_ransac_iterations_;
     ransac_backward.threshold_ = threshold;
     ransac_backward.probability_ = 0.99;
+    const auto time_backward_start = std::chrono::high_resolution_clock::now();
     bool ransac_backward_success = ransac_backward.computeModel();
+    last_ransac_stats_.pnp_backward_input = static_cast<int>(points_query.size());
+    last_ransac_stats_.pnp_backward_iterations = ransac_backward.iterations_;
+    last_ransac_stats_.pnp_backward_ms =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - time_backward_start)
+            .count();
     VLOG(1) << "RANSAC result (backward) - success: " << ransac_backward_success
             << " iterations performed: " << ransac_backward.iterations_
             << " inliers found: " << ransac_backward.inliers_.size();
